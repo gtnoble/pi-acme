@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Print pi sessions for the current working directory as llm-chat:// URIs.
+
+Output (tab-separated per line):
+  llm-chat+UUID<TAB>name<TAB>date<TAB>first-user-message-snippet
+
+Button-3 any llm-chat+UUID token in acme to load that session (requires pi-acme running).
+"""
+import os, sys, json
+from pathlib import Path
+from datetime import datetime
+
+def encode_cwd(cwd: str) -> str:
+    p = cwd.lstrip("/").replace("/", "-")
+    return f"--{p}--"
+
+SNIPPET_LEN = 60
+
+def first_user_text(obj: dict) -> str | None:
+    """Return the text of the first user message content block, or None."""
+    msg = obj.get("message", {})
+    if msg.get("role") != "user":
+        return None
+    for block in msg.get("content", []):
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text", "").strip()
+            if text:
+                # Collapse newlines/runs of whitespace to a single space
+                text = " ".join(text.split())
+                if len(text) > SNIPPET_LEN:
+                    text = text[:SNIPPET_LEN].rstrip() + "…"
+                return text
+    return None
+
+def parse_session_file(path: Path):
+    uuid = name = date_str = snippet = None
+    try:
+        with open(path) as f:
+            for i, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                t = obj.get("type")
+                if i == 0 and t == "session":
+                    uuid = obj.get("id")
+                    ts = obj.get("timestamp", "")
+                    try:
+                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        date_str = dt.strftime("%Y-%m-%d %H:%M")
+                    except Exception:
+                        date_str = ts
+                elif t == "session_info":
+                    name = obj.get("name", name)
+                elif t == "message" and snippet is None:
+                    snippet = first_user_text(obj)
+    except OSError:
+        return None
+    if uuid:
+        return (uuid, name or "(unnamed)", date_str or "", snippet or "")
+    return None
+
+def main():
+    sessions_root = Path.home() / ".pi" / "agent" / "sessions"
+    session_dir = sessions_root / encode_cwd(os.getcwd())
+    if not session_dir.exists():
+        sys.exit(0)
+    for p in sorted(session_dir.glob("*.jsonl"), reverse=True):
+        r = parse_session_file(p)
+        if r:
+            uuid, name, date, snippet = r
+            print(f"llm-chat+{uuid}\t{name}\t{date}\t{snippet}")
+
+if __name__ == "__main__":
+    main()

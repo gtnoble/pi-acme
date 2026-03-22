@@ -1,0 +1,5 @@
+#!/bin/sh
+# Print available pi models as model:// URIs to stdout.
+# Button-3 any URI in acme to switch the running pi-acme agent to that model.
+PI=${PI:-$(command -v pi || echo "$HOME/Software/node/node_current/bin/pi")}
+"$PI" --list-models "$@" | awk 'NR > 1 && NF >= 2 { print "model+" $1 "/" $2 }'

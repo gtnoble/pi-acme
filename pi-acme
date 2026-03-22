@@ -1,0 +1,1358 @@
+#!/usr/bin/env python3
+"""pi-acme — Acme frontend for the pi coding agent.
+
+Usage: pi-acme [--session UUID] [--model PROVIDER/ID]
+
+Creates a /+pi window in the current directory. Tag commands:
+  Send     — send the last paragraph as a prompt
+  Stop     — abort current run
+  Steer    — redirect the running agent with the last paragraph
+  New      — start a new session
+  Clear    — clear the conversation display
+  Models   — open model picker (button-3 any line to switch model)
+  Sessions — open session picker (button-3 any line to load session)
+"""
+
+import os, sys, json, asyncio, argparse, re, signal, shutil, logging, contextlib, hashlib, difflib
+from pathlib import Path
+import p9
+
+PLAN9      = os.environ.get("PLAN9", "/usr/local/plan9")
+ACMEEVENT  = f"{PLAN9}/bin/acmeevent"
+
+
+def _p9mount(name: str) -> p9.Fs:
+    """Connect to a plan9port service using the correct namespace path.
+
+    plan9port stores sockets as /tmp/ns.<user>.<display> (keeping the colon
+    in $DISPLAY literally), which differs from p9.namespace()'s computation.
+    Honour $NAMESPACE if set, otherwise derive the path directly.
+    """
+    ns = os.environ.get("NAMESPACE")
+    if not ns:
+        user = os.environ.get("USER", "nobody")
+        disp = os.environ.get("DISPLAY", ":0")
+        ns = f"/tmp/ns.{user}.{disp}"
+    return p9.dial(f"unix!{ns}/{name}")
+
+def _find_pi() -> str:
+    """Locate the pi binary, searching common install paths."""
+    if p := shutil.which("pi"):
+        return p
+    candidates = [
+        Path.home() / "Software/node/node_current/bin/pi",
+        Path("/usr/local/bin/pi"),
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return "pi"  # fall back and let it fail with a clear error
+
+PI  = _find_pi()
+PID = os.getpid()
+
+# ── logging ──────────────────────────────────────────────────────────────────
+# Log path is per-instance: /tmp/pi-acme-<cwd-slug>-<pid>.log
+# so that multiple simultaneous instances never share or truncate each other's log.
+
+def _make_log_path() -> Path:
+    cwd_slug = os.getcwd().lstrip("/").replace("/", "-")
+    return Path(f"/tmp/pi-acme-{cwd_slug}-{PID}.log")
+
+_LOG_PATH = _make_log_path()
+logging.basicConfig(
+    filename=str(_LOG_PATH),
+    level=logging.DEBUG,
+    format="%(asctime)s %(threadName)s %(levelname)s %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("pi-acme")
+log.info("pi-acme starting; PID=%d PI=%s", PID, PI)
+
+SEPARATOR = "\n\n" + "═" * 60 + "\n\n"
+
+# ── edit diff helper ──────────────────────────────────────────────────────────
+
+_DIFF_MAX_LINES = 30
+
+def edit_diff_lines(path: str, old: str, new: str, max_lines: int = _DIFF_MAX_LINES) -> list[str]:
+    """Return a compact list of display lines for an edit diff.
+
+    Strips the ---/+++/@@ header lines from unified_diff output and returns
+    only the +/-/context body lines, truncated to *max_lines* with a trailer
+    if needed.  Returns ['(no changes)'] when old == new.
+    """
+    if old == new:
+        return ["(no changes)"]
+    old_lines = old.splitlines(keepends=True)
+    new_lines = new.splitlines(keepends=True)
+    raw = list(difflib.unified_diff(old_lines, new_lines,
+                                    fromfile=f"a/{path}", tofile=f"b/{path}"))
+    # Drop the ---/+++ file header lines (first two) and all @@ hunk headers.
+    body = [l for l in raw if not l.startswith("---")
+                            and not l.startswith("+++")
+                            and not l.startswith("@@")]
+    # Strip trailing newline from each line for display (we add our own prefix).
+    body = [l.rstrip("\n") for l in body]
+    if len(body) <= max_lines:
+        return body
+    trailer = f"… {len(body) - max_lines} more lines"
+    return body[:max_lines] + [trailer]
+TAG_EXTRA = " | Send Stop Steer New Clear Models Agents Sessions Thinking Stats"
+
+THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"]
+
+def _fmt_k(n: int) -> str:
+    """Format a token count compactly: 800 → '800', 1500 → '1.5k', 200000 → '200k'."""
+    if n >= 1000:
+        v = n / 1000
+        return f"{int(v)}k" if v == int(v) else f"{v:.1f}k"
+    return str(n)
+
+# ── window-name uniqueness ────────────────────────────────────────────────────
+
+async def _unique_win_name(fs: p9.AsyncFs, preferred: str) -> str:
+    """Return *preferred* if no acme window currently has that name, otherwise
+    return ``preferred + f'-{PID}'``.  Uses the acme index file to check."""
+    try:
+        async with await fs.open("/index", p9.OREAD) as f:
+            index = (await f.read()).decode(errors="replace")
+        # Each line: id addr1 addr2 isdir name
+        existing = {line.split(None, 4)[4].strip()
+                    for line in index.splitlines()
+                    if len(line.split(None, 4)) == 5}
+        if preferred not in existing:
+            return preferred
+    except Exception as exc:
+        log.debug("_unique_win_name: index read failed: %s", exc)
+    return f"{preferred}-{PID}"
+
+# ── rc-quote parser ──────────────────────────────────────────────────────────
+
+def _rc_token(s: str, pos: int) -> tuple[str, int]:
+    if pos >= len(s):
+        return "", pos
+    if s[pos] != "'":
+        end = pos
+        while end < len(s) and not s[end].isspace():
+            end += 1
+        return s[pos:end], end
+    result, pos = [], pos + 1
+    while pos < len(s):
+        if s[pos] == "'":
+            if pos + 1 < len(s) and s[pos + 1] == "'":
+                result.append("'"); pos += 2
+            else:
+                pos += 1; break
+        else:
+            result.append(s[pos]); pos += 1
+    return "".join(result), pos
+
+def parse_acmeevent(line: str) -> dict | None:
+    log.debug("acmeevent raw: %r", line)
+    parts = line.split(None, 9)
+    if len(parts) < 10 or parts[0] != "event":
+        return None
+    c1, c2 = parts[1], parts[2]
+    q0, q1 = int(parts[3]), int(parts[4])
+    eq0, eq1 = int(parts[5]), int(parts[6])
+    flag, nr = int(parts[7]), int(parts[8])
+    rest = parts[9] if len(parts) > 9 else ""
+    pos, tokens = 0, []
+    for _ in range(3):
+        tok, pos = _rc_token(rest, pos)
+        tokens.append(tok)
+        while pos < len(rest) and rest[pos].isspace():
+            pos += 1
+    ev = dict(c1=c1, c2=c2, q0=q0, q1=q1, eq0=eq0, eq1=eq1,
+              flag=flag, nr=nr, text=tokens[0], arg=tokens[1], origin=tokens[2])
+    log.debug("parsed event: c1=%s c2=%s text=%r flag=%d", c1, c2, tokens[0], flag)
+    return ev
+
+# ── AcmeWin ──────────────────────────────────────────────────────────────────
+
+class AcmeWin:
+    def __init__(self, fs: p9.AsyncFs, winid: int):
+        self._fs   = fs
+        self.id    = winid
+        self._lock = asyncio.Lock()
+
+    def _path(self, f: str) -> str:
+        return f"/{self.id}/{f}"
+
+    async def _write(self, f: str, data: bytes):
+        async with await self._fs.open(self._path(f), p9.OWRITE) as fh:
+            await fh.write(data)
+
+    async def _write_str(self, f: str, text: str):
+        await self._write(f, text.encode())
+
+    async def ctl(self, cmd: str):
+        await self._write_str("ctl", cmd + "\n")
+
+    async def set_name(self, name: str): await self.ctl(f"name {name}")
+
+    async def append(self, text: str):
+        async with self._lock:
+            await self._write_str("addr", "$")
+            await self._write("data", text.encode())
+
+    async def replace_line1(self, text: str):
+        async with self._lock:
+            await self._write_str("addr", "1")
+            await self._write("data", (text + "\n").encode())
+
+    async def read_body(self) -> str:
+        async with await self._fs.open(self._path("body"), p9.OREAD) as f:
+            return (await f.read()).decode(errors="replace")
+
+    async def read_dot(self) -> tuple[int, int]:
+        """Return (q0, q1) character offsets of the current dot (selection)."""
+        async with self._lock:
+            await self._write_str("ctl", "addr=dot\n")
+            async with await self._fs.open(self._path("addr"), p9.OREAD) as f:
+                raw = (await f.read()).decode().strip()   # e.g. "12 34" (two ints)
+        parts = raw.split()
+        if len(parts) >= 2:
+            try:
+                return int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+        log.warning("read_dot: unexpected addr format: %r", raw)
+        return 0, 0
+
+    async def selection_text(self) -> str:
+        """Return the currently selected text, or '' if nothing is selected.
+
+        Uses the rdsel file, which acme snapshots atomically at open time.
+        """
+        try:
+            async with await self._fs.open(self._path("rdsel"), p9.OREAD) as f:
+                return (await f.read()).decode(errors="replace")
+        except Exception as exc:
+            log.debug("selection_text rdsel failed: %s", exc)
+            return ""
+
+    async def read_chars(self, q0: int, q1: int) -> str:
+        """Read rune range [q0, q1) from the body via addr/xdata."""
+        if q1 <= q0:
+            return ""
+        async with self._lock:
+            await self._write_str("addr", f"#{q0},#{q1}")
+            async with await self._fs.open(self._path("xdata"), p9.OREAD) as f:
+                return (await f.read()).decode(errors="replace")
+
+    async def send_event(self, c1, c2, q0, q1):
+        await self._write_str("event", f"{c1}{c2}{q0} {q1}\n")
+
+    def event_path(self) -> str:
+        return self._path("event")
+
+    async def scroll_top(self):
+        """Scroll the window to the top by setting dot to position 0."""
+        async with self._lock:
+            await self._write_str("addr", "#0")
+            await self._write_str("ctl", "dot=addr\nshow\n")
+
+    async def delete(self): await self.ctl("delete")
+
+
+async def new_win(fs: p9.AsyncFs) -> AcmeWin:
+    async with await fs.open("/new/ctl", p9.OREAD) as f:
+        winid = int((await f.read()).decode().split()[0])
+    return AcmeWin(fs, winid)
+
+# ── PiAcme ───────────────────────────────────────────────────────────────────
+
+class PiAcme:
+    def __init__(self, session_id: str | None, model: str | None, agent: str | None = None):
+        self.session_id        = session_id
+        self._current_model    = model or ""
+        self._current_agent    = agent or ""  # path to .agent.md file
+        self._current_thinking = ""           # e.g. "high", "off", etc.
+        self._streaming        = False
+        self._aborted       = False
+        self._text_emitted  = False  # did the current agent run emit any text?
+        self._section       = ""   # "thinking" | "text" | "tool" | ""
+        self._shutdown      = asyncio.Event()
+        self._pi_lock       = asyncio.Lock()
+        self.win: AcmeWin   = None
+        self._pi: asyncio.subprocess.Process = None
+        self._acme_fs: p9.AsyncFs = None
+        self._tasks: list   = []   # strong refs — prevents GC of pending tasks
+        self._bg_tasks: set = set() # fire-and-forget tasks
+        self._context_window: int         = 0     # model's max context in tokens
+        self._session_stats: dict         = {}    # last get_session_stats payload
+        self._turn_input_tokens: int      = 0     # input tokens for current/last turn
+        self._turn_output_tokens: int     = 0     # output tokens for current/last turn
+        self._pending_stats_summary: bool = False  # True while awaiting stats before SEPARATOR
+
+    # ── startup ──────────────────────────────────────────────────────────────
+
+    async def run(self):
+        self._acme_fs = await p9.nsmount_async("acme")
+        self.win = await self._make_win()
+        await self._launch_pi(self.session_id)
+        if self._current_model:
+            await self._rpc(self._set_model_rpc(self._current_model))
+        await self._bootstrap_session_id()
+        self._start_tasks()
+        try:
+            await self._shutdown.wait()
+        except asyncio.CancelledError:
+            pass
+        await self._stop_pi()
+        await self._acme_fs.close()
+
+    async def _bootstrap_session_id(self):
+        """Send get_state and read the response directly from pi stdout before
+        the _t_pi_stdout task starts, so session_id is populated before any
+        tool_execution_start events arrive."""
+        async with self._pi_lock:
+            p = self._pi
+        if not p:
+            return
+        await self._rpc({"type": "get_state"})
+        try:
+            buf = bytearray()
+            while True:
+                chunk = await asyncio.wait_for(p.stdout.read(65536), timeout=10)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    line, _, buf = buf.partition(b"\n")
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "model_select":
+                        # pi emits model_select on startup before responding to get_state;
+                        # capture it so we don't lose the default model.
+                        m = ev.get("model", {})
+                        pid = m.get("provider", "")
+                        mid = m.get("id", "")
+                        if pid and mid and not self._current_model:
+                            self._current_model = f"{pid}/{mid}"
+                            log.info("bootstrap model_select model=%s", self._current_model)
+                        cw = m.get("contextWindow", 0)
+                        if cw:
+                            self._context_window = cw
+                    elif ev.get("type") == "response" and ev.get("command") == "get_state":
+                        data = ev.get("data") or {}
+                        sid = data.get("sessionId")
+                        if sid:
+                            self.session_id = sid
+                            log.info("bootstrap session_id=%s", sid)
+                        tlevel = data.get("thinkingLevel")
+                        if tlevel:
+                            self._current_thinking = tlevel
+                            log.info("bootstrap thinkingLevel=%s", tlevel)
+                        model = data.get("model") or {}
+                        pid = model.get("provider", "")
+                        mid = model.get("id", "")
+                        if pid and mid and not self._current_model:
+                            self._current_model = f"{pid}/{mid}"
+                            log.info("bootstrap model=%s", self._current_model)
+                        cw = model.get("contextWindow", 0)
+                        if cw:
+                            self._context_window = cw
+                        await self._status("ready")
+                        return
+        except asyncio.TimeoutError:
+            log.warning("bootstrap get_state timed out")
+
+    async def _make_win(self) -> AcmeWin:
+        win = await new_win(self._acme_fs)
+        name = await _unique_win_name(self._acme_fs, f"{os.getcwd()}/+pi")
+        self._win_name = name
+        await win.set_name(name)
+        await win.ctl("cleartag")
+        await win._write_str("tag", TAG_EXTRA)
+        await win.append("● ready\n")
+        await win.ctl("clean")
+        return win
+
+    async def _launch_pi(self, session_id: str | None):
+        cmd = [PI, "--mode", "rpc"]
+        if session_id:
+            cmd += ["--session", session_id]
+        if self._current_agent:
+            cmd += ["--system-prompt", self._current_agent]
+        log.info("launching pi: %s", cmd)
+        async with self._pi_lock:
+            self._pi = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=os.getcwd())
+        log.info("pi PID=%d", self._pi.pid)
+
+    async def _stop_pi(self):
+        async with self._pi_lock:
+            p = self._pi
+        if p and p.returncode is None:
+            p.terminate()
+            try:
+                await asyncio.wait_for(p.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
+                with contextlib.suppress(Exception):
+                    await p.wait()
+
+    def _start_tasks(self):
+        for coro, name in [
+            (self._t_pi_stdout(),     "pi-out"),
+            (self._t_pi_stderr(),     "pi-err"),
+            (self._t_acme_events(),   "acme-ev"),
+            (self._t_plumb_model(),   "plumb-model"),
+            (self._t_plumb_agent(),   "plumb-agent"),
+            (self._t_plumb_session(), "plumb-session"),
+            (self._t_plumb_thinking(),"plumb-thinking"),
+        ]:
+            self._tasks.append(asyncio.create_task(coro, name=name))
+
+    # ── RPC ──────────────────────────────────────────────────────────────────
+
+    def _set_model_rpc(self, model: str) -> dict:
+        provider, _, model_id = model.partition("/")
+        return {"type": "set_model", "provider": provider, "modelId": model_id}
+
+    async def _rpc(self, obj: dict):
+        async with self._pi_lock:
+            p = self._pi
+        if p and p.returncode is None:
+            log.info("rpc send: %s", json.dumps(obj))
+            try:
+                p.stdin.write((json.dumps(obj) + "\n").encode())
+                await p.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                log.warning("rpc broken pipe")
+        else:
+            log.warning("rpc skipped: pi not running")
+
+    # ── status line ──────────────────────────────────────────────────────────
+
+    async def _status(self, state: str):
+        m = f" [{self._current_model}]" if self._current_model else ""
+        a = f" <{Path(self._current_agent).stem.removesuffix('.agent')}>" if self._current_agent else ""
+        s = f" session:{self.session_id[:8]}" if self.session_id else ""
+        k = f" ~{self._current_thinking}" if self._current_thinking else ""
+        ctx = ""
+        if self._turn_input_tokens and self._context_window:
+            pct = int(self._turn_input_tokens * 100 / self._context_window)
+            ctx = f" {_fmt_k(self._turn_input_tokens)}/{_fmt_k(self._context_window)} ({pct}%)"
+        await self.win.replace_line1(f"● {state}{a}{m}{k}{ctx}{s}")
+
+    # ── pi stdout task ────────────────────────────────────────────────────────
+
+    async def _t_pi_stdout(self):
+        async with self._pi_lock:
+            p = self._pi
+        buf = bytearray()
+        try:
+            while True:
+                chunk = await p.stdout.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    line, _, buf = buf.partition(b"\n")
+                    await self._dispatch_pi_line(line)
+        except Exception as exc:
+            log.error("_t_pi_stdout crashed: %s", exc, exc_info=True)
+            await self.win.append(f"\n⚠ Lost connection to pi ({exc}). Restarting…\n")
+            await self._stop_pi()
+            await self._launch_pi(self.session_id)
+            await self._rpc({"type": "get_state"})
+            self._tasks.append(asyncio.create_task(self._t_pi_stdout(), name="pi-out"))
+            self._tasks.append(asyncio.create_task(self._t_pi_stderr(), name="pi-err"))
+            await self._status("ready")
+
+    async def _dispatch_pi_line(self, raw: bytes):
+        log.debug("pi stdout: %r", raw[:200])
+        try:
+            ev = json.loads(raw)
+        except json.JSONDecodeError:
+            log.warning("pi stdout non-JSON: %r", raw[:200])
+            return
+        # Drop large fields that pi-acme never reads.  These embed cumulative
+        # or full-history payloads that grow without bound over a long session.
+        t = ev.get("type")
+        if t == "message_update":
+            ev.get("assistantMessageEvent", {}).pop("partial", None)
+        elif t == "turn_end":
+            ev.pop("toolResults", None)
+        elif t == "agent_end":
+            ev.pop("messages", None)
+        await self._on_pi(ev)
+
+    async def _on_pi(self, ev: dict):
+        t = ev.get("type", "")
+        if t == "agent_start":
+            self._streaming = True; self._section = ""; self._text_emitted = False
+            self._turn_input_tokens = 0; self._turn_output_tokens = 0
+            await self._status("running")
+        elif t == "agent_end":
+            self._streaming = False; self._section = ""
+            if self._aborted:
+                await self.win.append("\n⛔ Aborted.\n")
+                self._aborted = False
+            elif not self._text_emitted:
+                await self.win.append("\n⚠ No response — context may be too long. Try New session or a different model.\n")
+            # Request stats; _append_turn_summary + SEPARATOR will be appended
+            # when the get_session_stats response arrives.
+            self._pending_stats_summary = True
+            await self._rpc({"type": "get_session_stats"})
+            await self._status("ready")
+        elif t == "message_update":
+            sub = ev.get("assistantMessageEvent", {})
+            st = sub.get("type", "")
+            if st == "thinking_delta":
+                if self._section != "thinking":
+                    await self.win.append("\n│ "); self._section = "thinking"
+                await self.win.append(sub.get("delta", "").replace("\n", "\n│ "))
+            elif st == "thinking_end":
+                await self.win.append("\n\n"); self._section = ""
+            elif st == "text_delta":
+                if self._section != "text":
+                    if self._section: await self.win.append("\n")
+                    self._section = "text"
+                self._text_emitted = True
+                await self.win.append(sub.get("delta", ""))
+            elif st == "text_end":
+                self._section = ""
+        elif t == "tool_execution_start":
+            self._text_emitted = True   # a tool call counts as a real response
+            tool     = ev.get("toolName", "?")
+            args     = ev.get("args") or {}
+            tool_id  = ev.get("toolCallId", "")
+            tok      = hashlib.sha256(tool_id.encode()).hexdigest()[:16] if tool_id else ""
+            if self._section:
+                await self.win.append("\n\n")
+            else:
+                await self.win.append("\n")
+            if self.session_id and tok:
+                await self.win.append(f"\n┌ ⚙ {tool} llm-chat+{self.session_id}/tool/{tok}")
+            else:
+                await self.win.append(f"\n┌ ⚙ {tool}")
+            if tool == "edit" and "oldText" in args and "newText" in args:
+                await self.win.append(f"\n│ path: {args.get('path', '?')}")
+                for line in edit_diff_lines(args.get("path", ""), args["oldText"], args["newText"]):
+                    await self.win.append(f"\n│ {line}")
+            else:
+                for key, val in args.items():
+                    val = str(val).replace("\n", "↵")
+                    if len(val) > 200:
+                        val = val[:197] + "…"
+                    await self.win.append(f"\n│ {key}: {val}")
+            self._section = "tool"
+        elif t == "tool_execution_end":
+            is_err = ev.get("isError", False)
+            result = ev.get("result", "")
+            if is_err:
+                if result:
+                    first_line = str(result).split("\n")[0][:80]
+                    await self.win.append(f"\n└ ✗ {first_line}\n\n")
+                else:
+                    await self.win.append("\n└ ✗\n\n")
+            else:
+                await self.win.append("\n└ ✓\n\n")
+            self._section = ""
+        elif t == "message_end":
+            msg = ev.get("message") or {}
+            if msg.get("role") == "assistant":
+                usage = msg.get("usage") or {}
+                # Total context sent to the API = new input + cache hits + cache writes.
+                # Using only usage["input"] would show ~15 tokens after the first turn
+                # because the rest of the context is served from cache (cacheRead).
+                inp = (usage.get("input", 0)
+                       + usage.get("cacheRead", 0)
+                       + usage.get("cacheWrite", 0))
+                out = usage.get("output", 0)
+                if inp:
+                    self._turn_input_tokens = inp
+                if out:
+                    self._turn_output_tokens = out
+        elif t == "model_select":
+            model = ev.get("model", {})
+            pid = model.get("provider", "")
+            mid = model.get("id", "")
+            if pid and mid:
+                self._current_model = f"{pid}/{mid}"
+            cw = model.get("contextWindow", 0)
+            if cw:
+                self._context_window = cw
+            await self._status("ready" if not self._streaming else "running")
+        elif t == "response":
+            if not ev.get("success", True):
+                await self.win.append(f"\n⚠ pi error: {ev.get('error', '?')}\n")
+                self._streaming = False
+                await self._status("error")
+            elif ev.get("command") == "set_model":
+                data = ev.get("data") or {}
+                pid = data.get("provider", "")
+                mid = data.get("id", "")
+                if pid and mid:
+                    self._current_model = f"{pid}/{mid}"
+                cw = data.get("contextWindow", 0)
+                if cw:
+                    self._context_window = cw
+                await self._status("ready" if not self._streaming else "running")
+            elif ev.get("command") == "set_thinking_level":
+                await self._status("ready" if not self._streaming else "running")
+            elif ev.get("command") == "abort":
+                self._aborted = True
+            elif ev.get("command") == "get_state":
+                data = ev.get("data") or {}
+                sid = data.get("sessionId")
+                if sid:
+                    self.session_id = sid
+                tlevel = data.get("thinkingLevel")
+                if tlevel:
+                    self._current_thinking = tlevel
+                model = data.get("model") or {}
+                cw = model.get("contextWindow", 0)
+                if cw:
+                    self._context_window = cw
+                pid = model.get("provider", "")
+                mid = model.get("id", "")
+                if pid and mid and not self._current_model:
+                    self._current_model = f"{pid}/{mid}"
+                await self._status("ready" if not self._streaming else "running")
+            elif ev.get("command") == "get_session_stats":
+                data = ev.get("data") or {}
+                self._session_stats = data
+                if self._pending_stats_summary:
+                    self._pending_stats_summary = False
+                    await self._append_turn_summary()
+                    await self.win.append(SEPARATOR)
+                await self._status("ready" if not self._streaming else "running")
+            elif ev.get("command") == "new_session":
+                data = ev.get("data") or {}
+                self._session_stats = {}
+                self._turn_input_tokens = 0
+                self._turn_output_tokens = 0
+                # After new_session, fetch updated state to get new session id
+                await self._rpc({"type": "get_state"})
+
+    # ── pi stderr task ────────────────────────────────────────────────────────
+
+    async def _t_pi_stderr(self):
+        async with self._pi_lock:
+            p = self._pi
+        async for raw in p.stderr:
+            line = raw.decode(errors="replace").rstrip()
+            log.warning("pi stderr: %s", line)
+            if line: await self.win.append(f"\n[err] {line}\n")
+
+    # ── acme event task ───────────────────────────────────────────────────────
+
+    async def _t_acme_events(self):
+        log.info("acme event task started, winid=%d", self.win.id)
+        await self._run_event_loop(self.win, self._on_acme)
+        log.info("acme event task ending (window closed)")
+        self._shutdown.set()   # window closed → exit
+
+    async def _run_event_loop(self, win: AcmeWin, handler):
+        """Feed win's event file through acmeevent and dispatch parsed events."""
+        # Dedicated AsyncFs connection: event file read blocks until an event arrives.
+        event_fs = await p9.nsmount_async("acme")
+        proc = await asyncio.create_subprocess_exec(
+            ACMEEVENT,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+
+        feed_task = None
+
+        async def _feed():
+            try:
+                async with await event_fs.open(win.event_path(), p9.OREAD) as ef:
+                    async for chunk in ef:
+                        if proc.stdin.is_closing():
+                            break
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                    await proc.stdin.wait_closed()
+                except Exception:
+                    pass
+                await event_fs.close()
+
+        feed_task = asyncio.create_task(_feed(), name=f"event-feed-{win.id}")
+
+        try:
+            async for raw in proc.stdout:
+                ev = parse_acmeevent(raw.decode(errors="replace").rstrip("\n"))
+                if ev:
+                    await handler(ev)
+        finally:
+            # Ensure the subprocess is fully cleaned up before returning so
+            # that no live transports remain when the event loop closes.
+            feed_task.cancel()
+            try:
+                await asyncio.wait_for(feed_task, timeout=2)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+
+    # ── tool token click handler ──────────────────────────────────────────────
+
+    # Matches llm-chat+UUID/tool/TOK16 as emitted in the +pi body.
+    # The '+' replaces '://' from the old llm-chat:// format, avoiding
+    # acme's colon-stop in expandfile which truncated the token at ':'.
+    _TOOL_TOKEN_RE = re.compile(r'llm-chat\+[0-9a-f-]+/tool/[0-9a-f]+')
+
+    async def _try_open_tool_uri(self, ev: dict) -> bool:
+        """Detect an llm-chat+UUID/tool/TOK token near the click and open it.
+
+        Returns True if a token was found and llm-chat-open was launched.
+
+        Why this is needed
+        ------------------
+        acme's expand() with a zero-width click on a non-alnum character
+        (such as '+', '-', or '/') returns FALSE and fires no event at all.
+        We work around this by reading a small context window around the
+        position acme did expand (eq0/eq1) and scanning for the token
+        colons in the URI produce nothing at all, so writing the event back and
+        pattern ourselves.
+        """
+        # eq0/eq1 is the character range acme expanded the click to.
+        # Use the midpoint as the anchor; clamp to body bounds with a ±200-rune
+        # context window.
+        anchor = (ev["eq0"] + ev["eq1"]) // 2 if ev["eq1"] > ev["eq0"] else ev["q0"]
+        ctx_start = max(0, anchor - 200)
+        ctx_end   = anchor + 200
+
+        try:
+            ctx = await self.win.read_chars(ctx_start, ctx_end)
+        except Exception as exc:
+            log.debug("_try_open_tool_uri: read_chars failed: %s", exc)
+            return False
+
+        # Find all llm-chat+ tokens in the context window.
+        for m in self._TOOL_TOKEN_RE.finditer(ctx):
+            tok_q0 = ctx_start + m.start()
+            tok_q1 = ctx_start + m.end()
+            # The click anchor must fall within the token.
+            if tok_q0 <= anchor <= tok_q1:
+                token = m.group(0)
+                log.info("_try_open_tool_uri: launching llm-chat-open %s", token)
+                _t = asyncio.create_task(
+                    self._run_llm_chat_open(token), name="llm-chat-open")
+                self._bg_tasks.add(_t)
+                _t.add_done_callback(self._bg_tasks.discard)
+                return True
+
+        return False
+
+    async def _run_llm_chat_open(self, uri: str):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "llm-chat-open", uri,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE)
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0 and stderr:
+                await self.win.append(
+                    f"\n⚠ llm-chat-open: {stderr.decode(errors='replace').strip()}\n")
+        except Exception as exc:
+            log.error("_run_llm_chat_open failed: %s", exc)
+            await self.win.append(f"\n⚠ llm-chat-open error: {exc}\n")
+
+    async def _on_acme(self, ev: dict):
+        c1, c2, text = ev["c1"], ev["c2"], ev["text"].strip()
+        log.debug("acme event: c1=%s c2=%s text=%r flag=%d", c1, c2, text, ev["flag"])
+        if c2 in ("X", "x"):
+            # button-2 execute (body or tag).  Pi-acme commands are intercepted;
+            # everything else is written back so acme handles it natively —
+            # built-ins, shell commands, pipe operators (|, <, >) and all.
+            # Writing Xq0 q1 to the event file calls execute(t,q0,q1,external=TRUE)
+            # which bypasses the event-file gate and falls through to acme's full
+            # execute() path regardless of whether flag bit 1 is set.
+            dispatch = {
+                "Send":     self._cmd_send,
+                "Stop":     self._cmd_stop,
+                "Steer":    self._cmd_steer,
+                "New":      self._cmd_new,
+                "Clear":    self._cmd_clear,
+                "Models":   self._cmd_models,
+                "Agents":   self._cmd_agents,
+                "Sessions": self._cmd_sessions,
+                "Thinking": self._cmd_thinking,
+                "Stats":    self._cmd_stats,
+            }
+            fn = dispatch.get(text) if c1 == "M" else None
+            if fn:
+                _t = asyncio.create_task(fn())
+                self._bg_tasks.add(_t)
+                _t.add_done_callback(self._bg_tasks.discard)
+            else:
+                await self.win.send_event(c1, c2, ev["q0"], ev["q1"])
+        elif c2 in ("L", "l"):
+            # Try to find an llm-chat://…/tool/… URI around the click before
+            # falling back to the plumber.  We must do this ourselves because
+            # acme's expandfile only special-cases http:// and https://; for any
+            # other scheme the colon stops expansion, and clicking on a hyphen,
+            # slash, or colon in the URI causes expand() to return FALSE so acme
+            # never even sends an event — making the plumber unreachable for
+            # those positions.  By reading a small context window here and
+            # matching the URI pattern ourselves we handle all click positions.
+            if await self._try_open_tool_uri(ev):
+                return
+            # For all other look-ups pass the event back so acme can plumb
+            # normally (file names, http:// URLs, etc.).
+            await self.win.send_event(c1, c2, ev["q0"], ev["q1"])
+        elif ev["flag"] & 1:
+            await self.win.send_event(c1, c2, ev["q0"], ev["q1"])
+
+    # ── tag commands ─────────────────────────────────────────────────────────
+
+    async def _cmd_send(self):
+        text = await self.win.selection_text()
+        log.info("Send: selection=%r", text[:100] if text else "")
+        if not text: return
+        if not self._current_model:
+            await self.win.append("\n⚠ No model set. Use Models to pick one.\n")
+            return
+        if self._streaming:
+            await self.win.append("\n⚠ Agent is running — use Steer to redirect or Stop first.\n")
+            return
+        await self.win.append(f"\n▶ {text}\n")
+        await self._rpc({"type": "prompt", "message": text})
+
+    async def _cmd_stop(self):
+        await self._rpc({"type": "abort"})
+        await self._status("aborting…")
+
+    async def _cmd_steer(self):
+        text = await self.win.selection_text()
+        if not text: return
+        if not self._current_model:
+            await self.win.append("\n⚠ No model set. Use Models to pick one.\n")
+            return
+        await self.win.append(f"\n↩ Steer: {text}\n")
+        await self._rpc({"type": "prompt", "message": text, "streamingBehavior": "steer"})
+
+    async def _cmd_new(self):
+        await self._rpc({"type": "new_session"})
+        await self.win.append("\n── New session ──\n")
+        await self._status("ready")
+
+    async def _cmd_clear(self):
+        async with self.win._lock:
+            await self.win._write_str("addr", "1,$")
+            await self.win._write("data", b"")
+        await self._status("ready")
+
+    async def _cmd_models(self):
+        win = await new_win(self._acme_fs)
+        await win.set_name(f"{self._win_name}/+models")
+        await win.append("# Button-3 any model+ token to switch model.\n\n")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pi-list-models", stdout=asyncio.subprocess.PIPE)
+            out, _ = await proc.communicate()
+            # Rewrite each "model+PROVIDER/ID" line to "model+PID/PROVIDER/ID"
+            # so the plumb reader can route the token to this specific instance.
+            lines = out.decode(errors="replace").splitlines(keepends=True)
+            tagged = "".join(
+                line.replace("model+", f"model+{PID}/", 1)
+                if line.startswith("model+") else line
+                for line in lines
+            )
+            await win.append(tagged)
+        except Exception as e:
+            await win.append(f"Error: {e}\n")
+        await win.scroll_top()
+        await win.ctl("clean")
+
+    async def _cmd_agents(self):
+        agents_dir = Path.home() / ".copilot" / "agents"
+        win = await new_win(self._acme_fs)
+        await win.set_name(f"{self._win_name}/+agents")
+        await win.append("# Button-3 any agent+ token to switch agent (restarts session).\n\n")
+        try:
+            agents = sorted(agents_dir.glob("*.agent.md"))
+            if agents:
+                for agent_path in agents:
+                    name = agent_path.stem.removesuffix(".agent")
+                    await win.append(f"agent+{PID}/{name}\n")
+            else:
+                await win.append("(no agents found in ~/.copilot/agents/)\n")
+        except Exception as e:
+            await win.append(f"Error: {e}\n")
+        await win.scroll_top()
+        await win.ctl("clean")
+
+    async def _cmd_sessions(self):
+        win = await new_win(self._acme_fs)
+        await win.set_name(f"{self._win_name}/+sessions")
+        await win.append("# Button-3 any llm-chat+ token to load that session.\n\n")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pi-list-sessions",
+                stdout=asyncio.subprocess.PIPE,
+                cwd=os.getcwd())
+            out, _ = await proc.communicate()
+            # Rewrite "llm-chat+UUID" → "llm-chat+PID/UUID" so the plumb
+            # reader routes the token to this specific instance.
+            lines = out.decode(errors="replace").splitlines(keepends=True)
+            tagged = "".join(
+                re.sub(r'llm-chat\+([0-9a-f-]+)', rf'llm-chat+{PID}/\1', line)
+                for line in lines
+            )
+            await win.append(tagged)
+        except Exception as e:
+            await win.append(f"Error: {e}\n")
+        await win.scroll_top()
+        await win.ctl("clean")
+
+    async def _cmd_thinking(self):
+        win = await new_win(self._acme_fs)
+        await win.set_name(f"{self._win_name}/+thinking")
+        await win.append("# Button-3 any thinking+ token to set thinking level.\n\n")
+        for level in THINKING_LEVELS:
+            marker = "  ◀ current" if level == self._current_thinking else ""
+            await win.append(f"thinking+{PID}/{level}{marker}\n")
+        await win.scroll_top()
+        await win.ctl("clean")
+
+    # ── turn summary ─────────────────────────────────────────────────────────
+
+    async def _append_turn_summary(self):
+        """Append a compact token/cost summary line for the just-completed turn."""
+        parts = []
+        # Per-turn context usage: input tokens = full context sent to the API this call.
+        if self._turn_input_tokens and self._context_window:
+            pct = int(self._turn_input_tokens * 100 / self._context_window)
+            parts.append(
+                f"ctx {_fmt_k(self._turn_input_tokens)}/{_fmt_k(self._context_window)} ({pct}%)")
+        elif self._turn_input_tokens:
+            parts.append(f"ctx {self._turn_input_tokens:,}")
+        # Output tokens generated this turn.
+        if self._turn_output_tokens:
+            parts.append(f"↑{_fmt_k(self._turn_output_tokens)} out")
+        # Cumulative session cost.
+        cost = self._session_stats.get("cost", 0)
+        if cost:
+            parts.append(f"${cost:.4f} session")
+        if parts:
+            await self.win.append("\n[" + " | ".join(parts) + "]\n")
+
+    # ── Stats command ─────────────────────────────────────────────────────────
+
+    async def _cmd_stats(self):
+        """Open a +stats sub-window showing full token and cost breakdown."""
+        win = await new_win(self._acme_fs)
+        await win.set_name(f"{self._win_name}/+stats")
+        lines = ["# Session statistics\n\n"]
+        if self.session_id:
+            lines.append(f"Session:  {self.session_id[:8]}\n")
+        if self._current_model:
+            cw_note = f" ({_fmt_k(self._context_window)} ctx)" if self._context_window else ""
+            lines.append(f"Model:    {self._current_model}{cw_note}\n")
+        lines.append("\n")
+        if self._session_stats:
+            tokens = self._session_stats.get("tokens") or {}
+            inp  = tokens.get("input",      0)
+            out  = tokens.get("output",     0)
+            cr   = tokens.get("cacheRead",  0)
+            cw   = tokens.get("cacheWrite", 0)
+            tot  = tokens.get("total",      0)
+            cost = self._session_stats.get("cost", 0)
+            if self._context_window and inp:
+                pct = int(inp * 100 / self._context_window)
+                lines.append(f"Context:  {inp:,} / {self._context_window:,} ({pct}%)\n\n")
+            lines.append("Tokens this session:\n")
+            lines.append(f"  Input:       {inp:>12,}\n")
+            lines.append(f"  Output:      {out:>12,}\n")
+            if cr:
+                lines.append(f"  Cache read:  {cr:>12,}\n")
+            if cw:
+                lines.append(f"  Cache write: {cw:>12,}\n")
+            lines.append(f"  Total:       {tot:>12,}\n")
+            if cost:
+                lines.append(f"\nCost:     ${cost:.4f}\n")
+        else:
+            lines.append("(No statistics yet — complete a turn first.)\n")
+        if self._turn_input_tokens or self._turn_output_tokens:
+            lines.append("\nLast turn:\n")
+            if self._turn_input_tokens:
+                lines.append(f"  Input:  {self._turn_input_tokens:>12,}\n")
+            if self._turn_output_tokens:
+                lines.append(f"  Output: {self._turn_output_tokens:>12,}\n")
+        await win.append("".join(lines))
+        await win.scroll_top()
+        await win.ctl("clean")
+        # Fire a background refresh so the status line updates too.
+        await self._rpc({"type": "get_session_stats"})
+
+    # ── plumb: model ─────────────────────────────────────────────────────────
+
+    async def _t_plumb_model(self):
+        log.info("plumb-model task starting")
+        pid_prefix = f"model+{PID}/"
+        async for uri in self._plumb_reader("pi-model", "plumb-model"):
+            if not uri.startswith(pid_prefix):
+                log.debug("plumb-model: ignoring token for another instance: %r", uri)
+                continue
+            m = uri[len(pid_prefix):]
+            log.info("plumb-model: model=%r", m)
+            await self._rpc(self._set_model_rpc(m))
+            self._current_model = m
+            await self.win.append(f"\n[Model → {m}]\n\n")
+            await self._status("ready" if not self._streaming else "running")
+
+    # ── plumb: agent ──────────────────────────────────────────────────────────
+
+    async def _t_plumb_agent(self):
+        pid_prefix = f"agent+{PID}/"
+        async for uri in self._plumb_reader("pi-agent", "plumb-agent"):
+            if not uri.startswith(pid_prefix):
+                log.debug("plumb-agent: ignoring token for another instance: %r", uri)
+                continue
+            await self._switch_agent(uri[len(pid_prefix):])
+
+    async def _switch_agent(self, name: str):
+        agents_dir = Path.home() / ".copilot" / "agents"
+        if name.endswith(".agent.md"):
+            path = agents_dir / name
+        else:
+            path = agents_dir / f"{name}.agent.md"
+        if not path.exists():
+            await self.win.append(f"\n⚠ Agent not found: {path}\n")
+            return
+        self._current_agent = str(path)
+        await self.win.append(f"\n[Agent → {name}]\n\n")
+        await self._stop_pi()
+        self.session_id = None
+        await self._launch_pi(None)
+        if self._current_model:
+            await self._rpc(self._set_model_rpc(self._current_model))
+        await self._bootstrap_session_id()
+        for coro, tname in [(self._t_pi_stdout(), "pi-out"),
+                            (self._t_pi_stderr(), "pi-err")]:
+            self._tasks.append(asyncio.create_task(coro, name=tname))
+        await self._status("ready")
+
+    # ── plumb: thinking ──────────────────────────────────────────────────────
+
+    async def _t_plumb_thinking(self):
+        pid_prefix = f"thinking+{PID}/"
+        async for uri in self._plumb_reader("pi-thinking", "plumb-thinking"):
+            if not uri.startswith(pid_prefix):
+                log.debug("plumb-thinking: ignoring token for another instance: %r", uri)
+                continue
+            level = uri[len(pid_prefix):]
+            if level not in THINKING_LEVELS:
+                log.warning("plumb-thinking: unknown level %r", level)
+                continue
+            log.info("plumb-thinking: level=%r", level)
+            self._current_thinking = level
+            await self._rpc({"type": "set_thinking_level", "level": level})
+            await self.win.append(f"\n[Thinking → {level}]\n\n")
+            await self._status("ready" if not self._streaming else "running")
+
+    # ── plumb: session ────────────────────────────────────────────────────────
+
+    async def _t_plumb_session(self):
+        pid_prefix = f"llm-chat+{PID}/"
+        async for uri in self._plumb_reader("pi-session", "plumb-session"):
+            uri = uri.strip()
+            # Accept PID-tagged tokens (from our own +sessions picker).
+            if uri.startswith(pid_prefix):
+                uuid = uri[len(pid_prefix):]
+            # Also accept bare llm-chat+UUID for backwards compat / external
+            # sources, but only when no PID prefix is present (unambiguous).
+            else:
+                m = re.fullmatch(r'llm-chat\+([0-9a-f-]+)', uri)
+                if not m:
+                    log.debug("plumb-session: ignoring token for another instance: %r", uri)
+                    continue
+                uuid = m.group(1)
+            if re.fullmatch(r'[0-9a-f-]+', uuid):
+                await self._load_session(uuid)
+
+    async def _plumb_reader(self, port_name: str, name: str):
+        """Async generator yielding data fields from a plumb port via 9P.
+
+        Keeps the port file open continuously so no messages are dropped
+        between reads.  Each TREAD blocks until a message arrives; the file
+        is only closed (and reopened) on error.
+        """
+        while not self._shutdown.is_set():
+            plumb_fs = None
+            f = None
+            try:
+                plumb_fs = await p9.nsmount_async("plumb")
+                f = await plumb_fs.open(f"/{port_name}", p9.OREAD)
+                while not self._shutdown.is_set():
+                    log.debug("%s: waiting for message", name)
+                    data = await f._read_once(f._iounit)  # one TREAD = one plumb message
+                    if not data:
+                        continue
+                    lines = data.split(b"\n", 6)
+                    if len(lines) < 7:
+                        log.warning("%s: short message: %r", name, data[:60])
+                        continue
+                    payload = lines[6]
+                    try:
+                        ndata = int(lines[5])
+                        payload = payload[:ndata]
+                    except ValueError:
+                        pass
+                    log.debug("%s: got msg %r", name, payload[:60])
+                    yield payload.decode(errors="replace").strip()
+            except Exception as e:
+                log.exception("%s: exception: %s", name, e)
+                await asyncio.sleep(1)
+            finally:
+                if f is not None:
+                    try:
+                        await f.close()
+                    except Exception:
+                        pass
+                if plumb_fs is not None:
+                    try:
+                        await plumb_fs.close()
+                    except Exception:
+                        pass
+
+    # ── session history replay ────────────────────────────────────────────────
+
+    @staticmethod
+    def _sessions_dir() -> Path:
+        """Return ~/.pi/agent/sessions/<encoded-cwd>/"""
+        cwd = os.getcwd()
+        slug = "--" + cwd.lstrip("/").replace("/", "-") + "--"
+        return Path.home() / ".pi" / "agent" / "sessions" / slug
+
+    @staticmethod
+    def _find_session_file(uuid: str) -> Path | None:
+        """Scan all session dirs for a JSONL whose filename contains uuid."""
+        root = Path.home() / ".pi" / "agent" / "sessions"
+        if not root.exists():
+            return None
+        for d in root.iterdir():
+            if not d.is_dir():
+                continue
+            for f in d.glob(f"*{uuid}*.jsonl"):
+                return f
+        return None
+
+    async def _render_session_history(self, uuid: str):
+        """Read the JSONL for uuid and replay it into the window."""
+        path = self._find_session_file(uuid)
+        if path is None:
+            await self.win.append(f"[session file not found for {uuid[:8]}]\n")
+            return
+
+        # First pass: build a map toolCallId → result text (and isError flag)
+        tool_results: dict[str, tuple[str, bool]] = {}
+        try:
+            with open(path) as fh:
+                for raw in fh:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        ev = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "message":
+                        msg = ev["message"]
+                        if msg.get("role") == "toolResult":
+                            tid = msg.get("toolCallId", "")
+                            is_err = msg.get("isError", False)
+                            parts = []
+                            for blk in msg.get("content", []):
+                                if isinstance(blk, dict) and blk.get("type") == "text":
+                                    parts.append(blk.get("text", ""))
+                            tool_results[tid] = ("\n".join(parts), is_err)
+        except OSError as exc:
+            await self.win.append(f"[could not read session: {exc}]\n")
+            return
+
+        # Second pass: render in order
+        try:
+            with open(path) as fh:
+                lines = [l.strip() for l in fh if l.strip()]
+        except OSError:
+            return
+
+        buf = ""   # accumulate text to batch-append
+        last_usage: dict = {}  # usage from the last assistant message in this session
+
+        async def flush():
+            nonlocal buf
+            if buf:
+                await self.win.append(buf)
+                buf = ""
+
+        for raw in lines:
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+
+            t = ev.get("type", "")
+
+            if t == "model_change":
+                pid = ev.get("provider", "")
+                mid = ev.get("modelId", "")
+                if pid and mid:
+                    m = f"{pid}/{mid}"
+                    if m != self._current_model:
+                        self._current_model = m
+                        buf += f"[Model → {m}]\n"
+
+            elif t == "compaction":
+                summary = ev.get("summary", "").strip()
+                if summary:
+                    buf += f"\n── Compacted ──────────────────────────────────────────────\n"
+                    # indent each line with "│ "
+                    for line in summary.splitlines():
+                        buf += f"│ {line}\n"
+                    buf += f"── ─────────────────────────────────────────────────────────\n"
+
+            elif t == "message":
+                msg = ev["message"]
+                role = msg.get("role", "")
+
+                if role == "user":
+                    for blk in msg.get("content", []):
+                        if not isinstance(blk, dict):
+                            continue
+                        if blk.get("type") == "text":
+                            text = blk["text"].strip()
+                            if text:
+                                buf += f"\n▶ {text}\n"
+
+                elif role == "assistant":
+                    # Record usage so we can restore per-turn context stats.
+                    u = msg.get("usage") or {}
+                    if u:
+                        last_usage = u
+                    # Collect thinking blocks and text/toolCall blocks in order
+                    thinking_parts = []
+                    for blk in msg.get("content", []):
+                        if not isinstance(blk, dict):
+                            continue
+                        btype = blk.get("type", "")
+                        if btype == "thinking":
+                            thinking_parts.append(blk.get("thinking", "").strip())
+                        elif btype == "text":
+                            text = blk.get("text", "")
+                            if text:
+                                if thinking_parts:
+                                    # emit thinking block first
+                                    combined = "\n\n".join(thinking_parts)
+                                    buf += "\n│ " + combined.replace("\n", "\n│ ") + "\n\n"
+                                    thinking_parts = []
+                                buf += text
+                        elif btype == "toolCall":
+                            if thinking_parts:
+                                combined = "\n\n".join(thinking_parts)
+                                buf += "\n│ " + combined.replace("\n", "\n│ ") + "\n\n"
+                                thinking_parts = []
+                            tool_id   = blk.get("id", "")
+                            tool_name = blk.get("name", "?")
+                            args      = blk.get("arguments") or {}
+                            tok = hashlib.sha256(tool_id.encode()).hexdigest()[:16] if tool_id else ""
+                            if uuid and tok:
+                                buf += f"\n\n┌ ⚙ {tool_name} llm-chat+{uuid}/tool/{tok}"
+                            else:
+                                buf += f"\n\n┌ ⚙ {tool_name}"
+                            if tool_name == "edit" and "oldText" in args and "newText" in args:
+                                buf += f"\n│ path: {args.get('path', '?')}"
+                                for line in edit_diff_lines(args.get("path", ""), args["oldText"], args["newText"]):
+                                    buf += f"\n│ {line}"
+                            else:
+                                for key, val in args.items():
+                                    val_s = str(val).replace("\n", "↵")
+                                    if len(val_s) > 200:
+                                        val_s = val_s[:197] + "…"
+                                    buf += f"\n│ {key}: {val_s}"
+                            # Emit result line
+                            result_text, is_err = tool_results.get(tool_id, ("", False))
+                            if is_err:
+                                first_line = result_text.split("\n")[0][:80] if result_text else ""
+                                buf += f"\n└ ✗ {first_line}\n\n" if first_line else "\n└ ✗\n\n"
+                            else:
+                                buf += "\n└ ✓\n\n"
+                    # flush any remaining thinking with no following text
+                    if thinking_parts:
+                        combined = "\n\n".join(thinking_parts)
+                        buf += "\n│ " + combined.replace("\n", "\n│ ") + "\n\n"
+
+                # skip toolResult — already consumed above
+
+        await flush()
+        # Restore per-turn context stats from the last assistant message so the
+        # status line and +stats window show meaningful numbers immediately after
+        # a session is restored, without waiting for the first new turn.
+        if last_usage:
+            inp = (last_usage.get("input", 0)
+                   + last_usage.get("cacheRead", 0)
+                   + last_usage.get("cacheWrite", 0))
+            out = last_usage.get("output", 0)
+            if inp:
+                self._turn_input_tokens = inp
+            if out:
+                self._turn_output_tokens = out
+        await self.win.append(SEPARATOR)
+
+    async def _load_session(self, uuid: str):
+        await self.win.append(f"\n[Loading session {uuid[:8]}…]\n")
+        await self._render_session_history(uuid)
+        await self._stop_pi()
+        self.session_id = uuid
+        await self._launch_pi(uuid)
+        await self._bootstrap_session_id()
+        for coro, name in [(self._t_pi_stdout(), f"pi-out-{uuid[:8]}"),
+                           (self._t_pi_stderr(), f"pi-err-{uuid[:8]}")]:
+            self._tasks.append(asyncio.create_task(coro, name=name))
+        # Populate cumulative session stats (cost, total tokens) immediately so
+        # the status line and +stats window are accurate before any new turn.
+        await self._rpc({"type": "get_session_stats"})
+
+
+# ── main ─────────────────────────────────────────────────────────────────────
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--session", help="Session UUID to resume")
+    p.add_argument("--model",   help="Model string (provider/id)")
+    p.add_argument("--agent",   help="Agent name or path to .agent.md file")
+    args = p.parse_args()
+    agent = args.agent
+    if agent and not agent.endswith(".agent.md") and not os.path.exists(agent):
+        # treat as name → resolve from ~/.copilot/agents/
+        agent = str(Path.home() / ".copilot" / "agents" / f"{agent}.agent.md")
+    asyncio.run(PiAcme(session_id=args.session, model=args.model, agent=agent).run())
+
+if __name__ == "__main__":
+    main()
